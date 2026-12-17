@@ -332,11 +332,13 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             access_mode=access_mode,
         )
         selected_policy = _resolve_policy(policy)
-        if (kvcr_service_socket_path is None) != (compatibility_digest is None):
-            raise ValueError(
-                "kvcr_service_socket_path and compatibility_digest must be "
-                "configured together"
-            )
+        if compatibility_digest is not None and (
+            not isinstance(compatibility_digest, str)
+            or not compatibility_digest.strip()
+        ):
+            raise ValueError("compatibility_digest must be a non-empty string")
+        if kvcr_service_socket_path is not None and compatibility_digest is None:
+            raise ValueError("kvcr_service_socket_path requires compatibility_digest")
         missing = _REQUIRED_ROUTER_CAPABILITIES - set(router_capabilities or ())
         if missing:
             raise ValueError(
@@ -474,6 +476,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                         opportunistic_query=opportunistic_query,
                         metadata_retry_interval_ms=metadata_retry_interval_ms,
                         backend=remote_fw_dram_backend,
+                        compatibility_digest=compatibility_digest,
                     ),
                 ),
                 guard_config,
@@ -493,6 +496,12 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             if local_mapping is not None:
                 local_mapping.close()
             raise
+        if compatibility_digest is not None:
+            logger.info(
+                "KVCR peer identity: control_endpoint=%s peer_incarnation=%s",
+                control.endpoint,
+                self._kvcr.peer_incarnation,
+            )
         self._nixl_agent_name = self._kvcr.config.nixl_agent_name
         self._local_dram_mmap = local_mapping
         self._finished_jobs: list[JobResult] = []

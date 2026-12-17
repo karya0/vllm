@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import logging
 import mmap
 from collections.abc import Collection, Iterable, Mapping
 from types import SimpleNamespace
@@ -75,6 +76,7 @@ class RecordingKVCR:
         self.backend_configs = KVCRBackendConfigs()
         self.constructor_bindings: KVCRBindings | None = None
         self.nixl_agent_name = "recording"
+        self.peer_incarnation = "worker-incarnation"
         self.framework_control: _StubControlChannel | None = None
         self.inventory_sink = None
         self.query_status = QueryStatus.MISS
@@ -316,6 +318,7 @@ def test_kvcr_tier_configures_service_for_local_dp_rank(monkeypatch):
         guard_index=1,
         compatibility_digest="Opaque-Digest",
     )
+    assert kvcr.backend_configs.remote_fw_dram.compatibility_digest == "Opaque-Digest"
     assert kvcr.config is not None
     assert kvcr.config.pool_layouts == [("", tier.block_size_bytes)]
     (region,) = kvcr.backend_configs.framework_regions
@@ -620,13 +623,28 @@ def test_kvcr_tier_passes_selected_policy(monkeypatch, policy, expected_type):
     assert type(bindings.policy) is expected_type
 
 
+def test_kvcr_tier_publishes_capacity_guard_identity(monkeypatch, caplog):
+    """A worker without a claim socket can publish its provisioned identity."""
+    monkeypatch.setattr(logging.getLogger("vllm"), "propagate", True)
+    kvcr = RecordingKVCR()
+
+    with caplog.at_level(logging.INFO, logger=kvcr_manager.__name__):
+        _make_tier(monkeypatch, kvcr, compatibility_digest="Opaque-Digest")
+
+    assert kvcr.guard_config is None
+    assert kvcr.backend_configs.remote_fw_dram.compatibility_digest == "Opaque-Digest"
+    assert (
+        "KVCR peer identity: control_endpoint=tcp://127.0.0.1:7777 "
+        "peer_incarnation=worker-incarnation"
+    ) in caplog.messages
+
+
 @pytest.mark.parametrize(
-    ("socket_path", "digest"),
-    [("/tmp/kvcr.sock", None), (None, "Opaque-Digest")],
+    ("socket_path", "digest"), [("/tmp/kvcr.sock", None), (None, ""), (None, " ")]
 )
-def test_kvcr_tier_requires_complete_service_config(monkeypatch, socket_path, digest):
-    """Reject partial guard configuration before connecting to the service."""
-    with pytest.raises(ValueError, match="configured together"):
+def test_kvcr_tier_rejects_incomplete_identity(monkeypatch, socket_path, digest):
+    """Reject missing claim identity or an empty provisioned digest."""
+    with pytest.raises(ValueError, match="compatibility_digest"):
         _make_tier(
             monkeypatch,
             RecordingKVCR(),
