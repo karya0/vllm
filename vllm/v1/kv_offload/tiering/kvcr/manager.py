@@ -3,6 +3,8 @@
 """vLLM secondary-tier adapter for KVCR."""
 
 import ctypes
+import json
+import logging
 import mmap
 import socket
 import time
@@ -612,6 +614,29 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 )
                 continue
             self._jobs_by_op.pop(op_handle, None)
+            if (
+                successful_keys is not None
+                and job.req_context.kv_hints is not None
+                and logger.isEnabledFor(logging.DEBUG)
+            ):
+                loaded_keys = job.keys if success else sorted(successful_keys)
+                block_hashes = [
+                    self._key_adapter.encode_to_router(BlockKey(key))
+                    for key in loaded_keys
+                ]
+                if block_hashes and all(
+                    isinstance(value, int) for value in block_hashes
+                ):
+                    logger.debug(
+                        "KVCR load completed request_id=%s op=%d job_id=%d target=%s "
+                        "block_keys=%s block_hashes=%s",
+                        job.req_context.req_id,
+                        op_handle,
+                        job.job_id,
+                        self._nixl_agent_name,
+                        ":".join(key.hex() for key in loaded_keys),
+                        json.dumps(block_hashes, separators=(",", ":")),
+                    )
             positions = job.req_context._offload_key_positions
             end_token = max((positions.get(key, -1) for key in job.keys), default=-1)
             # Preserve ordering across requests, which may share prefix keys.

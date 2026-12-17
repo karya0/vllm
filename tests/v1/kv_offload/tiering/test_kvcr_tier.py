@@ -707,26 +707,28 @@ def test_kvcr_tier_requires_self_describing_inventory_events(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("successes", "expected"),
+    "successes",
     [
-        ((True, False), JobResult(13, False, {OffloadKey(b"k0")})),
-        ((False, True), JobResult(13, False, {OffloadKey(b"k1")})),
-        ((True, True), JobResult(13, True)),
+        (True, False),
+        (False, True),
+        (True, True),
     ],
     ids=["success-then-failure", "failure-then-success", "all-success"],
 )
-def test_kvcr_tier_accumulates_block_results(monkeypatch, successes, expected):
+def test_kvcr_tier_accumulates_block_results(monkeypatch, successes, caplog):
     """Wait for every block result and preserve partial success while draining."""
     kvcr = RecordingKVCR()
     tier = _make_tier(monkeypatch, kvcr)
-    keys = [OffloadKey(b"k0"), OffloadKey(b"k1")]
+    keys = [make_offload_key(bytes([value]), 0) for value in (12, 34)]
+    hint = KvHintsEnvelope(protocol_version="0.1", message_id="msg", actions=[])
+    monkeypatch.setenv("VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES", "1")
     tier.submit_load(
         TransferJob(
             job_id=13,
             keys=keys,
             chunk_ids=np.array([0, 1], dtype=np.int64),
             is_promotion=True,
-            req_context=ReqContext(req_id="req"),
+            req_context=ReqContext(req_id="req", kv_hints=hint),
         )
     )
 
@@ -736,6 +738,16 @@ def test_kvcr_tier_accumulates_block_results(monkeypatch, successes, expected):
     assert list(tier.get_finished_jobs()) == []
 
     kvcr.complete(op_handle, {keys[1]: successes[1]})
-    tier.drain_jobs()
+    with caplog.at_level(logging.DEBUG, logger=type(tier).__module__):
+        tier.drain_jobs()
 
+    loaded = [key for key, succeeded in zip(keys, successes, strict=True) if succeeded]
+    success = all(successes)
+    expected = JobResult(13, success, None if success else set(loaded))
     assert list(tier.get_finished_jobs()) == [expected]
+    assert (
+        f"KVCR load completed request_id=req op={op_handle} job_id=13 "
+        f"target={kvcr.nixl_agent_name} "
+        f"block_keys={':'.join(key.hex() for key in loaded)} "
+        f"block_hashes=[{','.join(str(key[0]) for key in loaded)}]"
+    ) in caplog.text
