@@ -715,7 +715,7 @@ def test_kvcr_tier_requires_self_describing_inventory_events(monkeypatch):
     ],
     ids=["success-then-failure", "failure-then-success", "all-success"],
 )
-def test_kvcr_tier_accumulates_block_results(monkeypatch, successes, caplog):
+def test_kvcr_tier_accumulates_block_results(monkeypatch, successes, caplog_vllm):
     """Wait for every block result and preserve partial success while draining."""
     kvcr = RecordingKVCR()
     tier = _make_tier(monkeypatch, kvcr)
@@ -738,7 +738,7 @@ def test_kvcr_tier_accumulates_block_results(monkeypatch, successes, caplog):
     assert list(tier.get_finished_jobs()) == []
 
     kvcr.complete(op_handle, {keys[1]: successes[1]})
-    with caplog.at_level(logging.DEBUG, logger=type(tier).__module__):
+    with caplog_vllm.at_level(logging.DEBUG, logger=type(tier).__module__):
         tier.drain_jobs()
 
     loaded = [key for key, succeeded in zip(keys, successes, strict=True) if succeeded]
@@ -750,4 +750,4 @@ def test_kvcr_tier_accumulates_block_results(monkeypatch, successes, caplog):
         f"target={kvcr.nixl_agent_name} "
         f"block_keys={':'.join(key.hex() for key in loaded)} "
         f"block_hashes=[{','.join(str(key[0]) for key in loaded)}]"
-    ) in caplog.text
+    ) in caplog_vllm.text
