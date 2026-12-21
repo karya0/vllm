@@ -334,13 +334,13 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             access_mode=access_mode,
         )
         selected_policy = _resolve_policy(policy)
-        if compatibility_digest is not None and (
+        if (
+            kvcr_service_socket_path is not None or compatibility_digest is not None
+        ) and (
             not isinstance(compatibility_digest, str)
             or not compatibility_digest.strip()
         ):
             raise ValueError("compatibility_digest must be a non-empty string")
-        if kvcr_service_socket_path is not None and compatibility_digest is None:
-            raise ValueError("kvcr_service_socket_path requires compatibility_digest")
         missing = _REQUIRED_ROUTER_CAPABILITIES - set(router_capabilities or ())
         if missing:
             raise ValueError(

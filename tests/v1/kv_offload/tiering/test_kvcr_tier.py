@@ -350,10 +350,18 @@ def test_kvcr_tier_converts_g3_paths(monkeypatch, tmp_path):
     [None, {"backpressure_cls": "EMABackpressureDetector"}],
     ids=["default", "backpressure"],
 )
-def test_kvcr_tier_adapts_request_and_load(monkeypatch, backpressure):
+def test_kvcr_tier_adapts_request_and_load(monkeypatch, backpressure, caplog_vllm):
     """Factory-created tiers preserve configuration and complete hinted loads."""
     kvcr = RecordingKVCR()
-    tier = _make_tier(monkeypatch, kvcr, backpressure=backpressure)
+    tier = _make_tier(
+        monkeypatch, kvcr, backpressure=backpressure, compatibility_digest="Opaque"
+    )
+    assert kvcr.guard_config is None
+    assert kvcr.backend_configs.remote_fw_dram.compatibility_digest == "Opaque"
+    assert (
+        "KVCR peer identity: control_endpoint=tcp://127.0.0.1:7777 "
+        "peer_incarnation=worker-incarnation"
+    ) in caplog_vllm.messages
     if backpressure is None:
         assert tier.bp_detector is None
     else:
@@ -623,22 +631,6 @@ def test_kvcr_tier_passes_selected_policy(monkeypatch, policy, expected_type):
     assert type(bindings.policy) is expected_type
 
 
-def test_kvcr_tier_publishes_capacity_guard_identity(monkeypatch, caplog):
-    """A worker without a claim socket can publish its provisioned identity."""
-    monkeypatch.setattr(logging.getLogger("vllm"), "propagate", True)
-    kvcr = RecordingKVCR()
-
-    with caplog.at_level(logging.INFO, logger=kvcr_manager.__name__):
-        _make_tier(monkeypatch, kvcr, compatibility_digest="Opaque-Digest")
-
-    assert kvcr.guard_config is None
-    assert kvcr.backend_configs.remote_fw_dram.compatibility_digest == "Opaque-Digest"
-    assert (
-        "KVCR peer identity: control_endpoint=tcp://127.0.0.1:7777 "
-        "peer_incarnation=worker-incarnation"
-    ) in caplog.messages
-
-
 @pytest.mark.parametrize(
     ("socket_path", "digest"), [("/tmp/kvcr.sock", None), (None, ""), (None, " ")]
 )
@@ -708,11 +700,7 @@ def test_kvcr_tier_requires_self_describing_inventory_events(monkeypatch):
 
 @pytest.mark.parametrize(
     "successes",
-    [
-        (True, False),
-        (False, True),
-        (True, True),
-    ],
+    [(True, False), (False, True), (True, True)],
     ids=["success-then-failure", "failure-then-success", "all-success"],
 )
 def test_kvcr_tier_accumulates_block_results(monkeypatch, successes, caplog_vllm):
@@ -722,6 +710,7 @@ def test_kvcr_tier_accumulates_block_results(monkeypatch, successes, caplog_vllm
     keys = [make_offload_key(bytes([value]), 0) for value in (12, 34)]
     hint = KvHintsEnvelope(protocol_version="0.1", message_id="msg", actions=[])
     monkeypatch.setenv("VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES", "1")
+    caplog_vllm.set_level(logging.DEBUG, logger=kvcr_manager.__name__)
     tier.submit_load(
         TransferJob(
             job_id=13,
@@ -736,10 +725,10 @@ def test_kvcr_tier_accumulates_block_results(monkeypatch, successes, caplog_vllm
     kvcr.completed.clear()
     kvcr.complete(op_handle, {keys[0]: successes[0]})
     assert list(tier.get_finished_jobs()) == []
+    assert "KVCR load completed" not in caplog_vllm.text
 
     kvcr.complete(op_handle, {keys[1]: successes[1]})
-    with caplog_vllm.at_level(logging.DEBUG, logger=type(tier).__module__):
-        tier.drain_jobs()
+    tier.drain_jobs()
 
     loaded = [key for key, succeeded in zip(keys, successes, strict=True) if succeeded]
     success = all(successes)
@@ -750,4 +739,4 @@ def test_kvcr_tier_accumulates_block_results(monkeypatch, successes, caplog_vllm
         f"target={kvcr.nixl_agent_name} "
         f"block_keys={':'.join(key.hex() for key in loaded)} "
         f"block_hashes=[{','.join(str(key[0]) for key in loaded)}]"
-    ) in caplog_vllm.text
+    ) in caplog_vllm.messages
