@@ -621,10 +621,11 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             ):
                 keys = job.keys if success else sorted(successful_keys)
                 hashes = [self._key_adapter.encode_to_router(BlockKey(k)) for k in keys]
+                req_id = job.req_context.req_id
                 logger.debug(
                     "KVCR load completed request_id=%s op=%d "
                     "block_keys=%s block_hashes=[%s]",
-                    job.req_context.req_id,
+                    req_id if req_id.isprintable() else ascii(req_id)[1:-1],
                     op_handle,
                     ":".join(key.hex() for key in keys),
                     ",".join(map(str, hashes)),
