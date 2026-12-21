@@ -3,7 +3,6 @@
 """vLLM secondary-tier adapter for KVCR."""
 
 import ctypes
-import json
 import logging
 import mmap
 import socket
@@ -53,6 +52,7 @@ from kvcr.types import (
 )
 from typing_extensions import override
 
+from vllm import envs
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
@@ -334,11 +334,9 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             access_mode=access_mode,
         )
         selected_policy = _resolve_policy(policy)
-        if (
-            kvcr_service_socket_path is not None or compatibility_digest is not None
-        ) and (
-            not isinstance(compatibility_digest, str)
-            or not compatibility_digest.strip()
+        if not (
+            (kvcr_service_socket_path is None and compatibility_digest is None)
+            or (isinstance(compatibility_digest, str) and compatibility_digest.strip())
         ):
             raise ValueError("compatibility_digest must be a non-empty string")
         missing = _REQUIRED_ROUTER_CAPABILITIES - set(router_capabilities or ())
@@ -616,27 +614,21 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             self._jobs_by_op.pop(op_handle, None)
             if (
                 successful_keys is not None
+                and (success or successful_keys)
                 and job.req_context.kv_hints is not None
                 and logger.isEnabledFor(logging.DEBUG)
+                and envs.VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES
             ):
-                loaded_keys = job.keys if success else sorted(successful_keys)
-                block_hashes = [
-                    self._key_adapter.encode_to_router(BlockKey(key))
-                    for key in loaded_keys
-                ]
-                if block_hashes and all(
-                    isinstance(value, int) for value in block_hashes
-                ):
-                    logger.debug(
-                        "KVCR load completed request_id=%s op=%d job_id=%d target=%s "
-                        "block_keys=%s block_hashes=%s",
-                        job.req_context.req_id,
-                        op_handle,
-                        job.job_id,
-                        self._nixl_agent_name,
-                        ":".join(key.hex() for key in loaded_keys),
-                        json.dumps(block_hashes, separators=(",", ":")),
-                    )
+                keys = job.keys if success else sorted(successful_keys)
+                hashes = [self._key_adapter.encode_to_router(BlockKey(k)) for k in keys]
+                logger.debug(
+                    "KVCR load completed request_id=%s op=%d "
+                    "block_keys=%s block_hashes=[%s]",
+                    job.req_context.req_id,
+                    op_handle,
+                    ":".join(key.hex() for key in keys),
+                    ",".join(map(str, hashes)),
+                )
             positions = job.req_context._offload_key_positions
             end_token = max((positions.get(key, -1) for key in job.keys), default=-1)
             # Preserve ordering across requests, which may share prefix keys.

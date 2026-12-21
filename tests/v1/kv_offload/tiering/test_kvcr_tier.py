@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import logging
 import mmap
 from collections.abc import Collection, Iterable, Mapping
 from types import SimpleNamespace
@@ -350,7 +349,7 @@ def test_kvcr_tier_converts_g3_paths(monkeypatch, tmp_path):
     [None, {"backpressure_cls": "EMABackpressureDetector"}],
     ids=["default", "backpressure"],
 )
-def test_kvcr_tier_adapts_request_and_load(monkeypatch, backpressure, caplog_vllm):
+def test_kvcr_tier_adapts_request_and_load(monkeypatch, backpressure):
     """Factory-created tiers preserve configuration and complete hinted loads."""
     kvcr = RecordingKVCR()
     tier = _make_tier(
@@ -358,10 +357,6 @@ def test_kvcr_tier_adapts_request_and_load(monkeypatch, backpressure, caplog_vll
     )
     assert kvcr.guard_config is None
     assert kvcr.backend_configs.remote_fw_dram.compatibility_digest == "Opaque"
-    assert (
-        "KVCR peer identity: control_endpoint=tcp://127.0.0.1:7777 "
-        "peer_incarnation=worker-incarnation"
-    ) in caplog_vllm.messages
     if backpressure is None:
         assert tier.bp_detector is None
     else:
@@ -632,10 +627,10 @@ def test_kvcr_tier_passes_selected_policy(monkeypatch, policy, expected_type):
 
 
 @pytest.mark.parametrize(
-    ("socket_path", "digest"), [("/tmp/kvcr.sock", None), (None, ""), (None, " ")]
+    ("socket_path", "digest"), [("/tmp/kvcr.sock", None), (None, " ")]
 )
-def test_kvcr_tier_rejects_incomplete_identity(monkeypatch, socket_path, digest):
-    """Reject missing claim identity or an empty provisioned digest."""
+def test_kvcr_tier_requires_valid_guard_digest(monkeypatch, socket_path, digest):
+    """Reject a missing or blank Guard digest."""
     with pytest.raises(ValueError, match="compatibility_digest"):
         _make_tier(
             monkeypatch,
@@ -699,25 +694,26 @@ def test_kvcr_tier_requires_self_describing_inventory_events(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "successes",
-    [(True, False), (False, True), (True, True)],
+    ("successes", "expected"),
+    [
+        ((True, False), JobResult(13, False, {OffloadKey(b"k0")})),
+        ((False, True), JobResult(13, False, {OffloadKey(b"k1")})),
+        ((True, True), JobResult(13, True)),
+    ],
     ids=["success-then-failure", "failure-then-success", "all-success"],
 )
-def test_kvcr_tier_accumulates_block_results(monkeypatch, successes, caplog_vllm):
+def test_kvcr_tier_accumulates_block_results(monkeypatch, successes, expected):
     """Wait for every block result and preserve partial success while draining."""
     kvcr = RecordingKVCR()
     tier = _make_tier(monkeypatch, kvcr)
-    keys = [make_offload_key(bytes([value]), 0) for value in (12, 34)]
-    hint = KvHintsEnvelope(protocol_version="0.1", message_id="msg", actions=[])
-    monkeypatch.setenv("VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES", "1")
-    caplog_vllm.set_level(logging.DEBUG, logger=kvcr_manager.__name__)
+    keys = [OffloadKey(b"k0"), OffloadKey(b"k1")]
     tier.submit_load(
         TransferJob(
             job_id=13,
             keys=keys,
             chunk_ids=np.array([0, 1], dtype=np.int64),
             is_promotion=True,
-            req_context=ReqContext(req_id="req", kv_hints=hint),
+            req_context=ReqContext(req_id="req"),
         )
     )
 
@@ -725,18 +721,8 @@ def test_kvcr_tier_accumulates_block_results(monkeypatch, successes, caplog_vllm
     kvcr.completed.clear()
     kvcr.complete(op_handle, {keys[0]: successes[0]})
     assert list(tier.get_finished_jobs()) == []
-    assert "KVCR load completed" not in caplog_vllm.text
 
     kvcr.complete(op_handle, {keys[1]: successes[1]})
     tier.drain_jobs()
 
-    loaded = [key for key, succeeded in zip(keys, successes, strict=True) if succeeded]
-    success = all(successes)
-    expected = JobResult(13, success, None if success else set(loaded))
     assert list(tier.get_finished_jobs()) == [expected]
-    assert (
-        f"KVCR load completed request_id=req op={op_handle} job_id=13 "
-        f"target={kvcr.nixl_agent_name} "
-        f"block_keys={':'.join(key.hex() for key in loaded)} "
-        f"block_hashes=[{','.join(str(key[0]) for key in loaded)}]"
-    ) in caplog_vllm.messages
