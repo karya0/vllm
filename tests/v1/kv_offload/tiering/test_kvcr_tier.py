@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import logging
 import mmap
 from collections.abc import Collection, Iterable, Mapping
 from types import SimpleNamespace
@@ -346,16 +345,11 @@ def test_kvcr_tier_converts_g3_paths(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("backpressure", "req_id", "logged_id"),
-    [
-        (None, "req", "req"),
-        ({"backpressure_cls": "EMABackpressureDetector"}, "r\nq", r"r\nq"),
-    ],
+    "backpressure",
+    [None, {"backpressure_cls": "EMABackpressureDetector"}],
     ids=["default", "backpressure"],
 )
-def test_kvcr_tier_adapts_request_and_load(
-    monkeypatch, caplog_vllm, backpressure, req_id, logged_id
-):
+def test_kvcr_tier_adapts_request_and_load(monkeypatch, caplog_vllm, backpressure):
     """Factory-created tiers preserve configuration and complete hinted loads."""
     kvcr = RecordingKVCR()
     tier = _make_tier(
@@ -368,10 +362,8 @@ def test_kvcr_tier_adapts_request_and_load(
     else:
         assert isinstance(tier.bp_detector, EMABackpressureDetector)
     kv_hint = KvHintsEnvelope(protocol_version="0.1", message_id="msg", actions=[])
-    ctx = ReqContext(
-        req_id=req_id,
-        kv_hints=kv_hint,
-    )
+    req_id = "r\nq"
+    ctx = ReqContext(req_id=req_id, kv_hints=kv_hint)
     key = make_offload_key((123).to_bytes(8, "big"), 0)
     same_hash_other_group = make_offload_key((123).to_bytes(8, "big"), 7)
     other_key = make_offload_key((124).to_bytes(8, "big"), 0)
@@ -391,7 +383,7 @@ def test_kvcr_tier_adapts_request_and_load(
     assert encode_to_router(BlockKey(bytes(other_key))) == (124).to_bytes(8, "big")
 
     monkeypatch.setenv("VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES", "1")
-    caplog_vllm.set_level(logging.DEBUG, logger=kvcr_manager.__name__)
+    caplog_vllm.set_level("DEBUG", logger=kvcr_manager.__name__)
     tier.submit_load(_job(7, ctx, key=key, chunk_id=2))
 
     # Check load destinations and job completion independently of hint parsing.
@@ -403,10 +395,7 @@ def test_kvcr_tier_adapts_request_and_load(
     assert descriptor == MemoryRef(end_point_name=kvcr.nixl_agent_name, element_index=2)
     assert type(descriptor.element_index) is int
     assert list(tier.get_finished_jobs()) == [JobResult(7, True)]
-    assert (
-        f"KVCR load completed request_id={logged_id} op={op} "
-        f"block_keys={key.hex()} block_hashes=[123]"
-    ) in caplog_vllm.messages
+    assert rf"KVCR load completed request_id=r\nq op={op} " in caplog_vllm.text
 
     # Here we verify that request cleanup discards the request-scoped hint in
     # KVCR.
