@@ -244,6 +244,9 @@ def _make_tier(
     control_ports: list[int] | None = None,
     data_parallel_rank_local: int | None = None,
     backpressure: dict[str, Any] | None = None,
+    tp_size: int = 2,
+    is_parallelism_agnostic: bool = False,
+    replicated_layout: bool = False,
 ) -> KVCRSecondaryTierManager:
     def make_control(_bind_host, bind_port, advertise_host):
         return _StubControlChannel(f"tcp://{advertise_host}:{int(bind_port)}")
@@ -286,9 +289,11 @@ def _make_tier(
                 model=SimpleNamespace(name="org/model", dtype="bfloat16"),
                 parallel=SimpleNamespace(
                     data_parallel_rank_local=data_parallel_rank_local,
-                    tp_size=2,
+                    tp_size=tp_size,
                     pp_size=1,
+                    is_parallelism_agnostic=is_parallelism_agnostic,
                 ),
+                replicated_layout=replicated_layout,
             ),
             kv_events_config=SimpleNamespace(
                 enable_kv_cache_events=enable_kv_cache_events,
@@ -734,7 +739,6 @@ def test_kvcr_tier_requires_complete_service_config(monkeypatch, socket_path, di
         )
 
 
-@pytest.mark.parametrize("from_environment", [False, True])
 @pytest.mark.parametrize(
     ("digest", "accepted"),
     [
@@ -746,19 +750,13 @@ def test_kvcr_tier_requires_complete_service_config(monkeypatch, socket_path, di
         ("", False),
     ],
 )
-def test_kvcr_tier_checks_digest_identity(
-    monkeypatch, digest, accepted, from_environment
-):
+def test_kvcr_tier_checks_digest_identity(monkeypatch, digest, accepted):
     """Refuse to start with a digest written for another model or sharding."""
     kvcr = RecordingKVCR()
-    options = {}
-    if from_environment:
-        monkeypatch.setenv("KVCR_COMPATIBILITY_DIGEST", digest)
-    else:
-        options = {
-            "kvcr_service_socket_path": "/tmp/kvcr.sock",
-            "compatibility_digest": digest,
-        }
+    options = {
+        "kvcr_service_socket_path": "/tmp/kvcr.sock",
+        "compatibility_digest": digest,
+    }
 
     if accepted:
         _make_tier(monkeypatch, kvcr, **options)
@@ -769,13 +767,64 @@ def test_kvcr_tier_checks_digest_identity(
         assert kvcr.config is None
 
 
-def test_kvcr_tier_starts_without_guard_or_digest(monkeypatch):
-    """Without a digest, nothing is checked and no Guard is configured."""
+@pytest.mark.parametrize(
+    ("digest", "accepted"),
+    [(_DIGEST, True), ("org/model-ft:bfloat16:tp2:pp1:weights-v1", False)],
+)
+def test_kvcr_tier_checks_digest_from_environment(monkeypatch, digest, accepted):
+    """The environment variable is checked like the configured digest."""
+    monkeypatch.setenv("KVCR_COMPATIBILITY_DIGEST", digest)
     kvcr = RecordingKVCR()
-    _make_tier(monkeypatch, kvcr)
+
+    if accepted:
+        _make_tier(monkeypatch, kvcr)
+        assert kvcr.config is not None
+    else:
+        with pytest.raises(ValueError, match="'org/model:bfloat16:tp2:pp1:'"):
+            _make_tier(monkeypatch, kvcr)
+        assert kvcr.config is None
+
+
+@pytest.mark.parametrize("tp_size", [2, 4])
+@pytest.mark.parametrize(
+    ("layout", "is_parallelism_agnostic", "replicated_layout"),
+    [
+        ("canonical", True, False),
+        # Canonical pure MLA on mp sets both.
+        ("canonical", True, True),
+        ("replicated", False, True),
+    ],
+)
+def test_kvcr_tier_shares_digest_across_tp_sizes(
+    monkeypatch, tp_size, layout, is_parallelism_agnostic, replicated_layout
+):
+    """Layouts that share KV across TP sizes accept one digest at each size."""
+    kvcr = RecordingKVCR()
+    _make_tier(
+        monkeypatch,
+        kvcr,
+        tp_size=tp_size,
+        is_parallelism_agnostic=is_parallelism_agnostic,
+        replicated_layout=replicated_layout,
+        kvcr_service_socket_path="/tmp/kvcr.sock",
+        compatibility_digest=f"org/model:bfloat16:{layout}:weights-v1",
+    )
 
     assert kvcr.config is not None
-    assert kvcr.guard_config is None
+
+
+def test_kvcr_tier_direct_layout_refuses_canonical_digest(monkeypatch):
+    """A direct engine must not load canonical KV at the same TP size."""
+    kvcr = RecordingKVCR()
+
+    with pytest.raises(ValueError, match="'org/model:bfloat16:tp2:pp1:'"):
+        _make_tier(
+            monkeypatch,
+            kvcr,
+            kvcr_service_socket_path="/tmp/kvcr.sock",
+            compatibility_digest="org/model:bfloat16:canonical:weights-v1",
+        )
+    assert kvcr.config is None
 
 
 def test_kvcr_tier_stores_and_emits_inventory(monkeypatch):

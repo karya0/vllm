@@ -359,9 +359,15 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             # another model with equal block sizes would load the wrong KV.
             model = offloading_spec.config.model
             parallel = offloading_spec.config.parallel
-            prefix = (
-                f"{model.name}:{model.dtype}:tp{parallel.tp_size}:pp{parallel.pp_size}:"
-            )
+            # Engines that share KV across TP sizes need equal digests, so these
+            # two layouts name themselves instead of the sharding.
+            if parallel.is_parallelism_agnostic:
+                layout = "canonical"
+            elif offloading_spec.config.replicated_layout:
+                layout = "replicated"
+            else:
+                layout = f"tp{parallel.tp_size}:pp{parallel.pp_size}"
+            prefix = f"{model.name}:{model.dtype}:{layout}:"
             if not digest.startswith(prefix):
                 raise ValueError(
                     f"KVCR compatibility digest {digest!r} must begin with {prefix!r}"
