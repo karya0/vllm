@@ -4,6 +4,7 @@
 
 import ctypes
 import mmap
+import os
 import socket
 import time
 import uuid
@@ -350,6 +351,21 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 "kvcr_service_socket_path and compatibility_digest must be "
                 "configured together"
             )
+        digest = compatibility_digest
+        if digest is None:
+            digest = os.environ.get("KVCR_COMPATIBILITY_DIGEST")
+        if digest is not None:
+            # KVCR only compares digests for equality, so a digest copied from
+            # another model with equal block sizes would load the wrong KV.
+            model = offloading_spec.config.model
+            parallel = offloading_spec.config.parallel
+            prefix = (
+                f"{model.name}:{model.dtype}:tp{parallel.tp_size}:pp{parallel.pp_size}:"
+            )
+            if not digest.startswith(prefix):
+                raise ValueError(
+                    f"KVCR compatibility digest {digest!r} must begin with {prefix!r}"
+                )
         missing = _REQUIRED_ROUTER_CAPABILITIES - set(router_capabilities or ())
         if missing:
             raise ValueError(

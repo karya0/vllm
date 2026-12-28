@@ -55,6 +55,14 @@ from vllm.v1.kv_offload.tiering.manager import (
     TieringTransferJob,
 )
 
+# Begins with the identity that `_make_tier` configures.
+_DIGEST = "org/model:bfloat16:tp2:pp1:weights-v1"
+
+
+@pytest.fixture(autouse=True)
+def _no_digest_in_environment(monkeypatch):
+    monkeypatch.delenv("KVCR_COMPATIBILITY_DIGEST", raising=False)
+
 
 def _parent_ctx(view):
     return ParentContext(threading.Lock(), view)
@@ -275,9 +283,12 @@ def _make_tier(
         tier_config=tier_config,
         offloading_spec=SimpleNamespace(
             config=SimpleNamespace(
+                model=SimpleNamespace(name="org/model", dtype="bfloat16"),
                 parallel=SimpleNamespace(
                     data_parallel_rank_local=data_parallel_rank_local,
-                )
+                    tp_size=2,
+                    pp_size=1,
+                ),
             ),
             kv_events_config=SimpleNamespace(
                 enable_kv_cache_events=enable_kv_cache_events,
@@ -346,7 +357,7 @@ def test_kvcr_tier_configures_service_for_local_dp_rank(monkeypatch):
         monkeypatch,
         kvcr,
         kvcr_service_socket_path="/tmp/kvcr.sock",
-        compatibility_digest="Opaque-Digest",
+        compatibility_digest=_DIGEST,
         secondary_g2_slots=1,
         control_ports=[7001, 7002],
         data_parallel_rank_local=1,
@@ -357,7 +368,7 @@ def test_kvcr_tier_configures_service_for_local_dp_rank(monkeypatch):
     assert kvcr.guard_config == KVCRGuardConfig(
         kvcr_service_socket_path="/tmp/kvcr.sock",
         guard_index=1,
-        compatibility_digest="Opaque-Digest",
+        compatibility_digest=_DIGEST,
     )
     assert kvcr.config is not None
     assert kvcr.config.pool_layouts == [("", tier.block_size_bytes)]
@@ -721,6 +732,50 @@ def test_kvcr_tier_requires_complete_service_config(monkeypatch, socket_path, di
             kvcr_service_socket_path=socket_path,
             compatibility_digest=digest,
         )
+
+
+@pytest.mark.parametrize("from_environment", [False, True])
+@pytest.mark.parametrize(
+    ("digest", "accepted"),
+    [
+        (_DIGEST, True),
+        ("org/model-ft:bfloat16:tp2:pp1:weights-v1", False),
+        ("org/model:float16:tp2:pp1:weights-v1", False),
+        ("org/model:bfloat16:tp1:pp1:weights-v1", False),
+        ("org/model:bfloat16:tp2:pp2:weights-v1", False),
+        ("", False),
+    ],
+)
+def test_kvcr_tier_checks_digest_identity(
+    monkeypatch, digest, accepted, from_environment
+):
+    """Refuse to start with a digest written for another model or sharding."""
+    kvcr = RecordingKVCR()
+    options = {}
+    if from_environment:
+        monkeypatch.setenv("KVCR_COMPATIBILITY_DIGEST", digest)
+    else:
+        options = {
+            "kvcr_service_socket_path": "/tmp/kvcr.sock",
+            "compatibility_digest": digest,
+        }
+
+    if accepted:
+        _make_tier(monkeypatch, kvcr, **options)
+        assert kvcr.config is not None
+    else:
+        with pytest.raises(ValueError, match="'org/model:bfloat16:tp2:pp1:'"):
+            _make_tier(monkeypatch, kvcr, **options)
+        assert kvcr.config is None
+
+
+def test_kvcr_tier_starts_without_guard_or_digest(monkeypatch):
+    """Without a digest, nothing is checked and no Guard is configured."""
+    kvcr = RecordingKVCR()
+    _make_tier(monkeypatch, kvcr)
+
+    assert kvcr.config is not None
+    assert kvcr.guard_config is None
 
 
 def test_kvcr_tier_stores_and_emits_inventory(monkeypatch):
